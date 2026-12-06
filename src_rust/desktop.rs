@@ -91,13 +91,28 @@ pub fn system() -> Box<dyn Desktop> {
     Box::new(imp::SystemDesktop::new())
 }
 
+/// Capture only the explicitly selected window for an opt-in room share.
+#[cfg(windows)]
+pub fn window_title(hwnd: isize) -> String { imp::window_title(hwnd) }
+#[cfg(not(windows))]
+pub fn window_title(_hwnd: isize) -> String { String::new() }
+
+#[cfg(windows)]
+pub fn capture_window_jpeg(hwnd: isize) -> Option<Vec<u8>> { imp::capture_window_jpeg(hwnd) }
+#[cfg(not(windows))]
+pub fn capture_window_jpeg(_hwnd: isize) -> Option<Vec<u8>> { None }
+
 #[cfg(windows)]
 mod imp {
     use super::*;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+        GetDIBits, GetWindowDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, DIB_RGB_COLORS,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
     use windows_sys::Win32::System::Memory::{VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     use windows_sys::Win32::System::Threading::{
@@ -105,10 +120,11 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
         SendMessageTimeoutW, SetCursorPos, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG,
         SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
     };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
 
     const LVM_GETITEMCOUNT: u32 = 0x1004;
     const LVM_GETITEMRECT: u32 = 0x100E;
@@ -137,6 +153,66 @@ mod imp {
 
     fn h(x: isize) -> HWND {
         x as HWND
+    }
+
+    pub fn window_title(hwnd: isize) -> String {
+        unsafe {
+            let hwnd = h(hwnd);
+            let n = GetWindowTextLengthW(hwnd).clamp(0, 512) as usize;
+            if n == 0 { return String::new(); }
+            let mut buf = vec![0u16; n + 1];
+            let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+            String::from_utf16_lossy(&buf[..got.min(n)])
+        }
+    }
+
+    pub fn capture_window_jpeg(hwnd: isize) -> Option<Vec<u8>> {
+        use image::ImageEncoder;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        unsafe {
+            let hwnd = h(hwnd);
+            if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 { return None; }
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rect) == 0 { return None; }
+            let (w, height) = ((rect.right - rect.left).clamp(1, 8192) as u32, (rect.bottom - rect.top).clamp(1, 8192) as u32);
+            if w as u64 * height as u64 > 16_000_000 { return None; }
+            let source = GetWindowDC(hwnd);
+            if source.is_null() { return None; }
+            let memory = CreateCompatibleDC(source);
+            if memory.is_null() { ReleaseDC(hwnd, source); return None; }
+            let bitmap = CreateCompatibleBitmap(source, w as i32, height as i32);
+            if bitmap.is_null() { DeleteDC(memory); ReleaseDC(hwnd, source); return None; }
+            let previous = SelectObject(memory, bitmap as _);
+            let printed = PrintWindow(hwnd, memory, 2) != 0;
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32, biHeight: -(height as i32), biPlanes: 1, biBitCount: 32,
+                biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0,
+                biClrUsed: 0, biClrImportant: 0,
+            };
+            let mut bgra = vec![0u8; w as usize * height as usize * 4];
+            // GetDIBits requires the bitmap to be deselected from the memory DC.
+            SelectObject(memory, previous);
+            let lines = if printed {
+                GetDIBits(memory, bitmap, 0, height, bgra.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS)
+            } else { 0 };
+            DeleteObject(bitmap as _);
+            DeleteDC(memory);
+            ReleaseDC(hwnd, source);
+            if lines == 0 { return None; }
+            for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); px[3] = 255; }
+            let Some(mut image) = image::RgbaImage::from_raw(w, height, bgra) else { return None };
+            if w > 960 {
+                let new_h = (height as f32 * 960.0 / w as f32).round().max(1.0) as u32;
+                image = image::imageops::resize(&image, 960, new_h, image::imageops::FilterType::Triangle);
+            }
+            let rgb = image::DynamicImage::ImageRgba8(image).to_rgb8();
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 60)
+                .write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ColorType::Rgb8).ok()?;
+            (bytes.len() <= 600_000).then_some(bytes)
+        }
     }
 
     unsafe fn class_name(hwnd: HWND) -> String {

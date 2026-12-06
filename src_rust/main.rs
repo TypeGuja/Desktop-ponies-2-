@@ -2,6 +2,8 @@
 // src_rust/main.rs
 
 mod app;
+mod multiplayer;
+mod upnp;
 
 use desktop_ponies_lib::editor::EditorWindow;
 use desktop_ponies_lib::loader::PonyCollection;
