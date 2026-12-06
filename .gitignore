@@ -1,4 +1,8 @@
 /target
+/android/.gradle
+/android/app/build
+/android/app/src/main/jniLibs/armeabi-v7a
+/android/app/src/main/jniLibs/arm64-v8a
 /desktop-ponies-rs.exe.WebView2
 # ключ облачного ИИ — не коммитить
 /ai_config.json
