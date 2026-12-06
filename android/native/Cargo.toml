@@ -1,0 +1,21 @@
+[package]
+name = "pony-motion"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "pony_motion"
+crate-type = ["cdylib"]
+
+[dependencies]
+fastrand = "2"
+image = { version = "0.24", default-features = false, features = ["gif", "png", "jpeg", "bmp"] }
+jni = "0.21"
+slint = { version = "=1.14.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software"] }
+
+[build-dependencies]
+slint-build = "=1.14.1"
+
+[profile.release]
+strip = true
+panic = "abort"

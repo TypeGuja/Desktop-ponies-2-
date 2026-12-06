@@ -1,0 +1,63 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.desktopponies.android'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.desktopponies.android'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
+    }
+
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'armeabi-v7a', 'arm64-v8a'
+            universalApk true
+        }
+    }
+
+    sourceSets {
+        main.assets.srcDirs += ['../../Ponies']
+        main.jniLibs.srcDirs += ['src/main/jniLibs']
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}
+
+def androidNdk = System.getenv('ANDROID_NDK_HOME') ?: "${System.getenv('ANDROID_HOME')}/ndk/30.0.16248370"
+def androidLlvmBin = "${androidNdk}/toolchains/llvm/prebuilt/windows-x86_64/bin"
+def windowsAndroidProject = rootProject.projectDir.absolutePath.replace('\\', '/')
+def wslAndroidProject = "/mnt/${windowsAndroidProject.substring(0, 1).toLowerCase()}${windowsAndroidProject.substring(2)}"
+
+tasks.register('buildRustArmv7', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'wsl', '-d', 'Ubuntu', '--', 'bash', "${wslAndroidProject}/build-armv7-wsl.sh"
+}
+
+tasks.register('buildRustArm64', Exec) {
+    workingDir rootProject.projectDir
+    environment 'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER', "${androidLlvmBin}/aarch64-linux-android26-clang.cmd"
+    environment 'ANDROID_NDK', androidNdk
+    commandLine 'cargo', 'build', '--manifest-path', 'native/Cargo.toml', '--target', 'aarch64-linux-android', '--target-dir', '../target/android-native-arm64', '--release'
+    doLast {
+        copy {
+            from "${rootProject.projectDir}/../target/android-native-arm64/aarch64-linux-android/release/libpony_motion.so"
+            into "${projectDir}/src/main/jniLibs/arm64-v8a"
+        }
+    }
+}
+
+tasks.named('preBuild').configure {
+    dependsOn tasks.named('buildRustArmv7'), tasks.named('buildRustArm64')
+}

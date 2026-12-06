@@ -1,0 +1,94 @@
+import { Button, ComboBox, Slider } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "Desktop Ponies";
+    width: 380px;
+    height: 640px;
+    background: #faf7ff;
+
+    in-out property <[string]> pony-options: ["Princess Luna"];
+    in-out property <int> selected-pony: 0;
+    in-out property <float> size-multiplier: 1.0;
+    in-out property <string> status-text: "Choose a pony to add it to your screen.";
+
+    callback add-pony(string, float);
+    callback apply-size(float);
+    callback request-overlay-permission();
+    callback remove-all();
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 14px;
+
+        Text {
+            text: "Desktop Ponies";
+            font-size: 30px;
+            color: #37244c;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: "Choose a pony, adjust its size, and let it move over your apps.";
+            font-size: 16px;
+            color: #4b4258;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: root.status-text;
+            font-size: 14px;
+            color: #79501b;
+            wrap: word-wrap;
+        }
+
+        Button {
+            text: "Allow display over other apps";
+            clicked => { root.request-overlay-permission(); }
+        }
+
+        ComboBox {
+            model: root.pony-options;
+            current-index <=> root.selected-pony;
+        }
+
+        Text {
+            text: "Pony size: " + round(root.size-multiplier * 100) + "%";
+            font-size: 16px;
+            color: #4b4258;
+        }
+
+        Slider {
+            minimum: 0.5;
+            maximum: 2.0;
+            value <=> root.size-multiplier;
+        }
+
+        Button {
+            text: "Apply size to active ponies";
+            clicked => { root.apply-size(root.size-multiplier); }
+        }
+
+        Button {
+            text: "Add pony";
+            clicked => {
+                if (root.pony-options.length > 0) {
+                    root.add-pony(root.pony-options[root.selected-pony], root.size-multiplier);
+                }
+            }
+        }
+
+        Button {
+            text: "Remove all ponies";
+            clicked => { root.remove-all(); }
+        }
+
+        Text {
+            text: "Behaviors and animations load from pony.ini.";
+            font-size: 13px;
+            color: #77727f;
+            wrap: word-wrap;
+        }
+
+        Rectangle { background: transparent; }
+    }
+}
