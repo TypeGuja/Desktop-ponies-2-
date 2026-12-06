@@ -286,6 +286,17 @@
     $('btn-editor').onclick = function () { send({ cmd: 'open_editor' }); status('Opening Pony Editor...'); };
     $('btn-reload').onclick = function () { send({ cmd: 'reload' }); status('Reloading ponies...'); };
 
+    // ------------------------------------------------------------ multiplayer
+    $('mp-host').onclick = function () { send({ cmd: 'mp_host', port: parseInt($('mp-port').value, 10) || 39421 }); };
+    $('mp-join').onclick = function () { send({ cmd: 'mp_join', address: $('mp-address').value.trim() }); };
+    $('mp-disconnect').onclick = function () { send({ cmd: 'mp_disconnect' }); };
+    $('mp-refresh-windows').onclick = function () { send({ cmd: 'mp_windows' }); };
+    $('mp-windows').onchange = function () {
+        send({ cmd: 'mp_select_window', hwnd: parseInt(this.value, 10) || 0 });
+        $('mp-share-toggle').checked = false;
+    };
+    $('mp-share-toggle').onchange = function () { send({ cmd: 'mp_share_window', enabled: this.checked }); };
+
     // ------------------------------------------------------------ receive
     window.dpReceive = function (msg) {
         if (msg.type === 'state') {
@@ -300,6 +311,20 @@
             showTab(msg.name);
         } else if (msg.type === 'counts') {
             state.counts = msg.counts; renderGrid();
+        } else if (msg.type === 'multiplayer') {
+            $('mp-status').textContent = msg.status || (msg.connected ? 'Connected' : 'Not connected');
+            $('mp-share-toggle').disabled = !msg.connected || !$('mp-windows').value;
+        } else if (msg.type === 'mp_windows') {
+            $('mp-windows').innerHTML = '<option value="">Choose a window…</option>' + (msg.windows || []).map(function (w) {
+                return '<option value="' + Number(w.hwnd) + '">' + esc(w.title) + ' (' + Number(w.w) + '×' + Number(w.h) + ')</option>';
+            }).join('');
+        } else if (msg.type === 'window_frame') {
+            $('mp-window-viewer').hidden = false;
+            $('mp-window-title').textContent = msg.title || 'Shared window';
+            $('mp-window-image').src = 'data:image/jpeg;base64,' + msg.jpeg;
+        } else if (msg.type === 'window_share_stopped') {
+            $('mp-window-viewer').hidden = true;
+            $('mp-window-image').removeAttribute('src');
         }
     };
     send({ cmd: 'ready' });

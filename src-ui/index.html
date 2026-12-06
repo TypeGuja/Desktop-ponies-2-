@@ -21,6 +21,7 @@
         <button class="tab" data-tab="options">Options</button>
         <button class="tab" data-tab="profiles">Profiles</button>
         <button class="tab" data-tab="ai">AI Dialogs</button>
+        <button class="tab" data-tab="multiplayer">Multiplayer</button>
         <button class="tab" data-tab="tools">Tools</button>
     </nav>
 
@@ -108,6 +109,28 @@
                     <label class="check"><input type="checkbox" id="ai-spont"> ponies comment on their own from time to time</label></div>
                 <div class="toolbar"><button class="btn primary" id="ai-save">Save AI settings</button>
                     <button class="btn danger" id="ai-clear">Remove key</button></div>
+            </div>
+        </section>
+
+        <section id="tab-multiplayer" class="pane">
+            <div class="card">
+                <h3>Play together</h3>
+                <p class="hint">Each player keeps their own desktop and ponies. Pony positions are shared directly; your whole screen is never sent.</p>
+                <div class="row"><label>Room port</label><input id="mp-port" type="number" min="1024" max="65535" value="39421">
+                    <button class="btn primary" id="mp-host">Create room</button></div>
+                <p class="hint">The game will try to open the room port on your router with UPnP and show an address to share. This works only if your router allows UPnP and your provider gives you a public IPv4 address. Turn off AmneziaVPN while hosting.</p>
+                <p class="hint">Prototype notice: the direct connection is not encrypted. Connect only with someone you trust, and share only windows that are okay to show.</p>
+                <div class="row"><label>Host address</label><input id="mp-address" placeholder="IP:port">
+                    <button class="btn" id="mp-join">Join room</button>
+                    <button class="btn danger" id="mp-disconnect">Disconnect</button></div>
+                <p class="hint" id="mp-status">Not connected</p>
+                <h3>Share one window</h3>
+                <p class="hint">Choose a window to send a small live preview to the other player. Sharing starts only after you turn it on.</p>
+                <div class="row"><label>Your windows</label><select id="mp-windows"><option value="">Choose a window…</option></select>
+                    <button class="btn" id="mp-refresh-windows">Refresh list</button>
+                    <label class="check"><input type="checkbox" id="mp-share-toggle"> Share selected window</label></div>
+                <div class="card" id="mp-window-viewer" hidden><strong id="mp-window-title"></strong><br>
+                    <img id="mp-window-image" alt="Shared window preview" style="display:block;max-width:100%;max-height:420px;margin-top:8px"></div>
             </div>
         </section>
 

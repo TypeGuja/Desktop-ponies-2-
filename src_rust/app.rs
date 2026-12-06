@@ -23,15 +23,17 @@ use desktop_ponies_lib::sim::{Context as SimContext, PonyId, World, STEP_SIZE};
 use desktop_ponies_lib::text::{self, TextRenderer};
 use desktop_ponies_lib::ui_state;
 use desktop_ponies_lib::winapi::{self, MonitorInfo};
+use crate::multiplayer::{Message as NetworkMessage, SharedPony};
 use serde_json::{json, Value};
 use softbuffer::{Context, Surface};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -140,6 +142,21 @@ pub struct App {
     luna: Luna,
     desktop: Box<dyn Desktop>,
     last_luna_at: Instant,
+    peer: Option<TcpStream>,
+    peer_rx: mpsc::Receiver<Result<TcpStream, String>>,
+    peer_tx: mpsc::Sender<Result<TcpStream, String>>,
+    network_rx: mpsc::Receiver<NetworkMessage>,
+    network_tx: mpsc::Sender<NetworkMessage>,
+    collection_rx: mpsc::Receiver<PonyCollection>,
+    remote_ponies: Vec<SharedPony>,
+    last_network_send: Instant,
+    peer_status: String,
+    selected_share_window: Option<isize>,
+    share_window: bool,
+    last_window_capture: Instant,
+    upnp_tx: mpsc::Sender<Result<crate::upnp::PortMapping, String>>,
+    upnp_rx: mpsc::Receiver<Result<crate::upnp::PortMapping, String>>,
+    port_mapping: Option<crate::upnp::PortMapping>,
 }
 
 // ------------------------------------------------------------------ helpers
@@ -190,10 +207,13 @@ impl App {
         let profile = Options::current_profile_name(&root);
         let options = Options::load_profile(&root, &profile, false);
         let monitors = winapi::monitors();
-        let collection = PonyCollection::load(&root, true);
-        println!("[App] Loaded {} ponies and {} houses", collection.bases.len(), collection.houses.len());
+        let collection = PonyCollection::empty(&root);
+        let (collection_tx, collection_rx) = mpsc::channel();
         let ai_config_path = root.join("ai_config.json");
         let ai_config = AiConfig::load(&ai_config_path);
+        let (peer_tx, peer_rx) = mpsc::channel();
+        let (network_tx, network_rx) = mpsc::channel();
+        let (upnp_tx, upnp_rx) = mpsc::channel();
 
         let region = winapi::allowed_area(&monitors, &options.screens, options.allowed_region);
         let mut world = World::new(SimContext::new(region), None);
@@ -247,9 +267,30 @@ impl App {
             luna: Luna::new(None),
             desktop: desktop::system(),
             last_luna_at: Instant::now(),
+            peer: None,
+            peer_rx,
+            peer_tx,
+            network_rx,
+            network_tx,
+            collection_rx,
+            remote_ponies: Vec::new(),
+            last_network_send: Instant::now(),
+            peer_status: "Не подключено".to_string(),
+            selected_share_window: None,
+            share_window: false,
+            last_window_capture: Instant::now(),
+            upnp_tx,
+            upnp_rx,
+            port_mapping: None,
         };
         app.set_collection(collection);
         app.sync_context();
+        let load_root = app.root.clone();
+        std::thread::spawn(move || {
+            let loaded = PonyCollection::load(&load_root, true);
+            println!("[App] Loaded {} ponies and {} houses", loaded.bases.len(), loaded.houses.len());
+            let _ = collection_tx.send(loaded);
+        });
         app
     }
 
@@ -414,6 +455,7 @@ impl App {
         });
         self.push(json!({"type": "state", "data": data}));
         self.push_active(true);
+        self.push_multiplayer();
     }
 
     fn active_json(&self) -> (Value, Value) {
@@ -440,6 +482,122 @@ impl App {
 
     fn status(&self, text: &str) {
         self.push(json!({"type": "status", "text": text}));
+    }
+
+    fn push_multiplayer(&self) {
+        self.push(json!({"type":"multiplayer","status":self.peer_status,"connected":self.peer.is_some()}));
+    }
+
+    fn poll_multiplayer(&mut self) {
+        if let Ok(collection) = self.collection_rx.try_recv() {
+            self.sprites.clear();
+            self.set_collection(collection);
+            self.push_state();
+            self.status("Pony collection loaded");
+        }
+        while let Ok(result) = self.upnp_rx.try_recv() {
+            match result {
+                Ok(mapping) => {
+                    self.peer_status = format!("Адрес для друга: {}:{}", mapping.external_ip, mapping.external_port);
+                    self.port_mapping = Some(mapping);
+                }
+                Err(error) => {
+                    self.peer_status = format!("Автооткрытие не сработало: {}. Проверьте UPnP/публичный IP и отключите VPN.", error);
+                }
+            }
+            self.push_multiplayer();
+        }
+        while let Ok(result) = self.peer_rx.try_recv() {
+            match result {
+                Ok(stream) => match stream.try_clone() {
+                    Ok(reader) => {
+                        crate::multiplayer::read_loop(reader, self.network_tx.clone());
+                        self.peer = Some(stream);
+                        self.remote_ponies.clear();
+                        self.peer_status = "Подключено: отображаются пони второго игрока".to_string();
+                    }
+                    Err(e) => self.peer_status = format!("Ошибка подключения: {}", e),
+                },
+                Err(e) => self.peer_status = format!("Не удалось подключиться: {}", e),
+            }
+            self.push_multiplayer();
+        }
+        while let Ok(message) = self.network_rx.try_recv() {
+            match message {
+                NetworkMessage::Snapshot { ponies } => {
+                    self.remote_ponies = ponies.into_iter().filter(|p| {
+                        p.directory.len() <= 160 && p.behavior.len() <= 160
+                            && p.x.is_finite() && p.y.is_finite()
+                            && (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)
+                            && p.time_ms.is_finite() && p.time_ms >= 0.0
+                    }).take(500).collect();
+                }
+                NetworkMessage::WindowFrame { enabled, title, jpeg_base64 } => {
+                    if !enabled {
+                        self.push(json!({"type":"window_share_stopped"}));
+                    } else if jpeg_base64.len() <= 800_000 {
+                        self.push(json!({"type":"window_frame","title":title,"jpeg":jpeg_base64}));
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_multiplayer_snapshot(&mut self) {
+        if self.last_network_send.elapsed() < Duration::from_millis(100) { return; }
+        self.last_network_send = Instant::now();
+        let Some(peer) = self.peer.as_mut() else { return };
+        let r = self.world.ctx.region;
+        let ponies = self.world.ponies.iter().take(500).filter_map(|p| {
+            let loc = p.location();
+            let x = (loc.x - r.x as f32) / r.w.max(1) as f32;
+            let y = (loc.y - r.y as f32) / r.h.max(1) as f32;
+            (x.is_finite() && y.is_finite()).then(|| SharedPony {
+                directory: p.base.directory.clone(), behavior: p.current_behavior().name.clone(),
+                x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0),
+                facing_right: p.facing_right(), time_ms: p.image_time_index().max(0.0),
+            })
+        }).collect();
+        if crate::multiplayer::send(peer, &NetworkMessage::Snapshot { ponies }).is_err() {
+            self.peer = None;
+            self.remote_ponies.clear();
+            self.peer_status = "Соединение прервано".to_string();
+            self.push_multiplayer();
+        }
+    }
+
+    fn send_shared_window(&mut self) {
+        if !self.share_window || self.peer.is_none() || self.last_window_capture.elapsed() < Duration::from_millis(500) { return; }
+        self.last_window_capture = Instant::now();
+        let Some(hwnd) = self.selected_share_window else { return };
+        if desktop::window_title(hwnd).is_empty() {
+            self.share_window = false;
+            if let Some(peer) = self.peer.as_mut() {
+                let _ = crate::multiplayer::send(peer, &NetworkMessage::WindowFrame { enabled: false, title: String::new(), jpeg_base64: String::new() });
+            }
+            self.push_multiplayer();
+            return;
+        }
+        let Some(jpeg) = desktop::capture_window_jpeg(hwnd) else { return };
+        use base64::Engine;
+        let message = NetworkMessage::WindowFrame {
+            enabled: true, title: desktop::window_title(hwnd),
+            jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
+        };
+        if let Some(peer) = self.peer.as_mut() {
+            if crate::multiplayer::send(peer, &message).is_err() {
+                self.peer = None;
+                self.remote_ponies.clear();
+                self.peer_status = "Соединение прервано".to_string();
+                self.push_multiplayer();
+            }
+        }
+    }
+
+    fn close_port_mapping(&mut self) {
+        if let Some(mapping) = self.port_mapping.take() {
+            std::thread::spawn(move || crate::upnp::close_tcp_port(mapping));
+        }
     }
 
     // ------------------------------------------------------------ ponies
@@ -666,6 +824,67 @@ impl App {
                 self.close_chat();
                 self.push_state();
             }
+            "mp_host" => {
+                let port = v["port"].as_u64().unwrap_or(39421).clamp(1024, 65535) as u16;
+                self.peer_status = format!("Ожидание игрока на порту {}", port);
+                crate::multiplayer::host(format!("0.0.0.0:{}", port), self.peer_tx.clone());
+                let upnp_tx = self.upnp_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = upnp_tx.send(crate::upnp::open_tcp_port(port));
+                });
+                self.push_multiplayer();
+            }
+            "mp_join" => {
+                let address = v["address"].as_str().unwrap_or("").trim().to_string();
+                if address.is_empty() || address.len() > 255 || address.chars().any(char::is_control) {
+                    self.peer_status = "Введите адрес вида IP:порт".to_string();
+                } else {
+                    self.peer_status = format!("Подключение к {}…", address);
+                    crate::multiplayer::join(address, self.peer_tx.clone());
+                }
+                self.push_multiplayer();
+            }
+            "mp_disconnect" => {
+                self.close_port_mapping();
+                if self.share_window {
+                    if let Some(peer) = self.peer.as_mut() {
+                        let _ = crate::multiplayer::send(peer, &NetworkMessage::WindowFrame { enabled: false, title: String::new(), jpeg_base64: String::new() });
+                    }
+                }
+                self.peer = None;
+                self.remote_ponies.clear();
+                self.share_window = false;
+                self.peer_status = "Не подключено".to_string();
+                self.push_multiplayer();
+            }
+            "mp_windows" => {
+                let own = self.own_hwnds.borrow().clone();
+                let windows: Vec<Value> = self.desktop.windows(&own).into_iter().filter_map(|w| {
+                    let title = desktop::window_title(w.hwnd);
+                    (!title.trim().is_empty()).then(|| json!({"hwnd":w.hwnd,"title":title,"w":w.frame.w,"h":w.frame.h}))
+                }).collect();
+                self.push(json!({"type":"mp_windows","windows":windows}));
+            }
+            "mp_select_window" => {
+                if self.share_window {
+                    if let Some(peer) = self.peer.as_mut() {
+                        let _ = crate::multiplayer::send(peer, &NetworkMessage::WindowFrame { enabled: false, title: String::new(), jpeg_base64: String::new() });
+                    }
+                }
+                self.selected_share_window = v["hwnd"].as_i64().map(|n| n as isize);
+                self.share_window = false;
+                self.push_multiplayer();
+            }
+            "mp_share_window" => {
+                let requested = v["enabled"].as_bool().unwrap_or(false);
+                self.share_window = requested && self.peer.is_some() && self.selected_share_window.is_some();
+                if !self.share_window {
+                    if let Some(peer) = self.peer.as_mut() {
+                        let _ = crate::multiplayer::send(peer, &NetworkMessage::WindowFrame { enabled: false, title: String::new(), jpeg_base64: String::new() });
+                    }
+                }
+                self.push_multiplayer();
+            }
             "open_editor" => launch_editor(),
             "reload" => {
                 let c = PonyCollection::load(&self.root, true);
@@ -675,6 +894,7 @@ impl App {
                 self.status("Pony collection reloaded");
             }
             "exit" => {
+                self.close_port_mapping();
                 self.save_current_state();
                 event_loop.exit();
             }
@@ -1074,6 +1294,7 @@ impl App {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_multiplayer();
         let raw_ms = self.start.elapsed().as_secs_f64() * 1000.0;
         // Если кадры долго не шли (пони были скрыты, ПК спал), время симуляции
         // не должно "прыгать" — иначе она бы разом отыгрывала тысячи шагов.
@@ -1190,6 +1411,8 @@ impl App {
         self.world.update(now_ms);
         self.world.ctx.cursor = cursor;
         self.play_sounds();
+        self.send_multiplayer_snapshot();
+        self.send_shared_window();
 
         // ---- окно: прозрачность для кликов
         let over = self.menu.is_some() || hit.is_some() || self.dragging.is_some();
@@ -1376,6 +1599,21 @@ impl App {
                         render::blit(&mut buffer, bw, bh, f, a.w as usize, a.h as usize, e.top_left.0 - ox, e.top_left.1 - oy);
                     }
                 }
+            }
+        }
+
+        // Персонажи другого игрока рисуются локально поверх его собственного рабочего стола.
+        let region = self.world.ctx.region;
+        for remote in &self.remote_ponies {
+            let Some(base) = self.bases.iter().find(|b| ci_eq(&b.directory, &remote.directory)).cloned() else { continue };
+            let Some(index) = base.behavior_by_name(&remote.behavior) else { continue };
+            let behavior = &base.behaviors[index];
+            let image = if remote.facing_right { &behavior.right_image } else { &behavior.left_image };
+            if let Some(animation) = self.sprites.get(&image.path, scale) {
+                let f = animation.frame_at(remote.time_ms, behavior.do_not_repeat_image_animations);
+                let x = region.x + (remote.x * region.w as f32) as i32 - animation.w as i32 / 2;
+                let y = region.y + (remote.y * region.h as f32) as i32 - animation.h as i32 / 2;
+                render::blit(&mut buffer, bw, bh, f, animation.w as usize, animation.h as usize, x - ox, y - oy);
             }
         }
 
@@ -1632,6 +1870,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_multiplayer();
         let now = Instant::now();
         if now >= self.next_frame {
             self.frame(event_loop);
